@@ -23,6 +23,8 @@ from airflow.exceptions import AirflowException
 from yeedu.operators.job_operator import YeeduJobRunOperator
 from yeedu.operators.notebook_operator import YeeduNotebookRunOperator
 from yeedu.operators.healthcheck_operator import YeeduHealthCheckOperator
+from yeedu.utils.metadata import TASK_RUN_ID_XCOM_KEY, TASK_EXECUTION_COUNT_XCOM_KEY, RESOLVED_PARAMS_XCOM_KEY, get_job_parameters
+from yeedu.utils.common import resolve_params_by_value, REFERENCE_ERRORS
 from typing import List
 from urllib.parse import urlparse
 
@@ -33,8 +35,9 @@ class YeeduOperator(BaseOperator):
     def __init__(
         self,
         job_url: str,
-        connection_id: str,
+        connection_id: str = None,
         token_variable_name: str = None,
+        task_cluster_id: int = None,
         arguments: str = None,
         loop_input: str = None,
         conf: List[str] = None,
@@ -90,6 +93,7 @@ class YeeduOperator(BaseOperator):
         self.job_url = job_url
         self.connection_id = connection_id
         self.token_variable_name = token_variable_name
+        self.task_cluster_id = task_cluster_id
         self.arguments = arguments
         self.loop_input = loop_input
         self.cluster_ids = self._prepare_cluster_ids(cluster_ids)
@@ -216,6 +220,13 @@ class YeeduOperator(BaseOperator):
 
         ti.xcom_push(key=composite_key, value=value)
 
+        # read back by {{ tasks.<this task>.run_id }} / {{ tasks.<this task>.execution_count }} in other tasks
+        ti.xcom_push(key=TASK_RUN_ID_XCOM_KEY, value=str(ti.id))
+        ti.xcom_push(key=TASK_EXECUTION_COUNT_XCOM_KEY, value=ti.try_number)
+
+        if self.job_type in ("job", "notebook"):
+            self._check_task_params(context)
+
         if self.job_type == "job":
             job_operator = YeeduJobRunOperator(
                 job_id=self.conf_id,
@@ -225,21 +236,15 @@ class YeeduOperator(BaseOperator):
                 connection_id=self.connection_id,
                 token_variable_name=self.token_variable_name,
                 restapi_port=self.restapi_port,
+                task_cluster_id=self.task_cluster_id,
                 arguments=self.arguments,
                 conf=self.conf,
                 cluster_ids=self.cluster_ids,
                 # Airflow 3.1+ gives operators a structlog logger, which has no getChild, so it is passed as is
                 logger=self.log
             )
-            try:
-                result = job_operator.execute(context)
-                # Push tracking info to XCom for email notifications
-                self._push_execution_info(ti, job_operator)
-                return result
-            except Exception as e:
-                # Push tracking info even on failure
-                self._push_execution_info(ti, job_operator)
-                raise
+            self._active_operator = job_operator
+            return job_operator.execute(context)
         elif self.job_type == "notebook":
             notebook_operator = YeeduNotebookRunOperator(
                 base_url=self.base_url,
@@ -249,6 +254,7 @@ class YeeduOperator(BaseOperator):
                 connection_id=self.connection_id,
                 token_variable_name=self.token_variable_name,
                 restapi_port=self.restapi_port,
+                task_cluster_id=self.task_cluster_id,
                 arguments=self.arguments,
                 conf=self.conf,
                 cluster_ids=self.cluster_ids,
@@ -273,32 +279,51 @@ class YeeduOperator(BaseOperator):
         else:
             raise AirflowException(f"Unknown job_type: {self.job_type}")
 
-    def _push_execution_info(self, ti, operator) -> None:
+    def _check_task_params(self, context) -> None:
         """
-        Push execution tracking info to XCom for email notifications.
+        Fail before the run is submitted when a task parameter references a task value, job parameter or
+        task parameter that does not exist. Only checks the references; the run still resolves the values itself.
+        The pipeline and task parameters as resolved here are saved first, so the task run page can show them.
+        """
+        dag_params = self._param_values(getattr(context.get("dag"), "params", None))
+        task_params = {
+            key: value for key, value in self._param_values(self.params).items()
+            if key not in dag_params or dag_params[key] != value
+        }
+        pipeline_entries, _ = resolve_params_by_value(get_job_parameters(context), context)
+        task_entries, errors = resolve_params_by_value(task_params, context)
+        self._save_resolved_params(context, {"pipeline_parameters": pipeline_entries, "task_parameters": task_entries})
+        for e in errors:
+            if isinstance(e, REFERENCE_ERRORS):
+                self.log.error(str(e))
+                raise AirflowException(str(e)) from e
+        for e in errors:
+            # Not a reference error (e.g. metadata lookup failed), keep the previous behaviour and run the task
+            self.log.warning("Could not check task parameter references: %s", e)
 
-        Args:
-            ti: TaskInstance from context
-            operator: The sub-operator (job or notebook) that was executed
-        """
+    def _save_resolved_params(self, context, resolved: dict) -> None:
+        """Saves the resolved parameters for the task run page; a failure here never stops the task."""
         try:
-            # Push cluster bump attempts if any
-            attempted_clusters = getattr(operator, 'attempted_clusters', [])
-            if attempted_clusters:
-                ti.xcom_push(key='yeedu_cluster_attempts',
-                             value=attempted_clusters)
-
-            # Push error summary if available
-            error_summary = getattr(operator, 'last_error_summary', None)
-            if error_summary:
-                ti.xcom_push(key='yeedu_error_summary', value=error_summary)
-
-            # Push Yeedu run URL
-            yeedu_url = getattr(operator, 'yeedu_run_url', None)
-            if yeedu_url:
-                ti.xcom_push(key='yeedu_run_url', value=yeedu_url)
+            context["ti"].xcom_push(key=RESOLVED_PARAMS_XCOM_KEY, value=resolved)
         except Exception as e:
-            self.log.warning(f"Failed to push execution info to XCom: {e}")
+            self.log.warning("Could not save the resolved parameters: %s", e)
+
+    @staticmethod
+    def _param_values(params) -> dict:
+        """Plain key/value dict of Airflow params (ParamsDict or dict)."""
+        if not params:
+            return {}
+        return dict(params.dump()) if hasattr(params, "dump") else dict(params)
+
+    def on_kill(self) -> None:
+        """
+        Called by Airflow when the task is terminated (e.g. the pipeline run is stopped). Stops the Yeedu job run
+        so it does not keep running after its task has gone. Notebook runs are stopped by the notebook operator's
+        own SIGTERM handler.
+        """
+        job_operator = getattr(self, "_active_operator", None)
+        if isinstance(job_operator, YeeduJobRunOperator):
+            job_operator.stop_run()
 
     def _validate_conf(self, conf: List[str]) -> List[str]:
         """

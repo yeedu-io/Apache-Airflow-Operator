@@ -27,6 +27,7 @@ class YeeduNotebookRunOperator:
         connection_id: str,
         token_variable_name: str,
         restapi_port: int,
+        task_cluster_id: int = None,
         arguments: str = None,
         conf: list = None,
         cluster_ids: list = None,
@@ -42,6 +43,7 @@ class YeeduNotebookRunOperator:
         self.connection_id = connection_id
         self.token_variable_name = token_variable_name
         self.restapi_port = restapi_port
+        self.task_cluster_id = task_cluster_id
         self.arguments = arguments
         self.conf = conf
         self.cluster_ids = cluster_ids or []
@@ -55,6 +57,10 @@ class YeeduNotebookRunOperator:
         # Cluster bump tracking
         # Start at -1 to indicate using notebook's default cluster
         self.current_cluster_index = -1
+        # Clusters the attempts of this task ran on, in order, and the clusters the workspace can use (None = unknown)
+        self.clusters_tried = []
+        self.usable_cluster_ids = None
+        self._next_cluster_cache = None
         self.should_bump_cluster = False
         self.cluster_bumped_successfully = False
         # Bump pattern from job operator
@@ -83,10 +89,8 @@ class YeeduNotebookRunOperator:
         )
         self.log = logger
 
-        # Tracking for email notifications
-        self.attempted_clusters: list = []
-        self.last_error_summary: str = None
-        self.yeedu_run_url: str = None
+    # Wait before reading a finished run's logs a second time, when the first read had no cluster bump pattern
+    LOG_RECHECK_DELAY_SECONDS = 30
 
     def _should_bump_cluster_from_logs(self, run_id: int) -> bool:
         """
@@ -99,23 +103,30 @@ class YeeduNotebookRunOperator:
             bool: True if error patterns indicate cluster bump would help, False otherwise
         """
         try:
-            wf_errors = "\n".join(
-                self.hook.get_notebook_workflow_errors(run_id) or [])
+            # Logs of a run that just ended can still be incomplete; when nothing matches, read them once more after a wait
+            for check in range(2):
+                if check > 0:
+                    self.log.info(
+                        f"No cluster bump pattern in the logs of run {run_id} yet; reading them again in {self.LOG_RECHECK_DELAY_SECONDS} seconds")
+                    time.sleep(self.LOG_RECHECK_DELAY_SECONDS)
 
-            if self._BUMP_PATTERN.search(wf_errors):
-                return True
+                wf_errors = "\n".join(
+                    self.hook.get_notebook_workflow_errors(run_id) or [])
 
-            stderr = self.hook.get_notebook_logs(
-                run_id, "stderr", last_n_lines=1000) or ""
+                if self._BUMP_PATTERN.search(wf_errors):
+                    return True
 
-            if self._BUMP_PATTERN.search(stderr):
-                return True
+                stderr = self.hook.get_notebook_logs(
+                    run_id, "stderr", last_n_lines=1000) or ""
 
-            stdout = self.hook.get_notebook_logs(
-                run_id, "stdout", last_n_lines=1000) or ""
+                if self._BUMP_PATTERN.search(stderr):
+                    return True
 
-            if self._BUMP_PATTERN.search(stdout):
-                return True
+                stdout = self.hook.get_notebook_logs(
+                    run_id, "stdout", last_n_lines=1000) or ""
+
+                if self._BUMP_PATTERN.search(stdout):
+                    return True
 
             return False
 
@@ -124,48 +135,34 @@ class YeeduNotebookRunOperator:
                 f"Error checking logs for cluster bump eligibility: {e}")
             return False
 
-    def _build_error_summary(self, run_id: int = None) -> str:
+    def _next_cluster_index(self):
         """
-        Build a concise error summary from notebook execution for email notifications.
-
-        Args:
-            run_id: The run ID to fetch errors for (optional, uses self.run_id if not provided)
-
-        Returns:
-            A truncated error summary string
+        Index of the next fallback to bump to, or None. Skips clusters already tried and ones the workspace can no
+        longer use; worked out once per attempt, so each skip is logged once.
         """
-        try:
-            # First check if we have cell-level error information
-            if self.error_name and self.error_value:
-                error_text = f"{self.error_name}: {self.error_value}"
-                return error_text[:1500] if len(error_text) > 1500 else error_text
+        key = (self.current_cluster_index, len(self.clusters_tried))
+        if not self._next_cluster_cache or self._next_cluster_cache[0] != key:
+            index = self.hook.next_fallback_cluster_index(
+                self.cluster_ids, self.current_cluster_index + 1, self.clusters_tried, self.usable_cluster_ids)
+            self._next_cluster_cache = (key, index)
+        return self._next_cluster_cache[1]
 
-            # Try to get workflow errors
-            rid = run_id or self.run_id
-            if rid:
-                wf_errors = self.hook.get_notebook_workflow_errors(rid) or []
-                if wf_errors:
-                    error_text = "\n".join(wf_errors[-10:])
-                    return error_text[:1500] if len(error_text) > 1500 else error_text
-
-                # Fall back to stderr
-                stderr = self.hook.get_notebook_logs(
-                    rid, "stderr", last_n_lines=20) or ""
-                if stderr:
-                    return stderr[:1500] if len(stderr) > 1500 else stderr
-
-            return "No error details available"
-        except Exception as e:
-            return f"Failed to retrieve error details: {e}"
+    def _attempt_cluster_id(self):
+        """Cluster the current attempt runs on: the fallback being tried, the task cluster, or the notebook's own one."""
+        if self.current_cluster_index >= 0:
+            return self.cluster_ids[self.current_cluster_index]
+        if self.task_cluster_id is not None:
+            return self.task_cluster_id
+        return self.hook.get_run_cluster_id(self.run_id, 'notebook')
 
     def _can_bump_cluster(self) -> bool:
         """
-        Check if cluster bump is possible (more clusters available).
+        Check if cluster bump is possible (another usable fallback cluster is left).
 
         Returns:
             bool: True if more clusters are available for bumping, False otherwise
         """
-        return (self.cluster_ids and self.current_cluster_index < len(self.cluster_ids) - 1)
+        return bool(self.cluster_ids) and self._next_cluster_index() is not None
 
     def _should_bump_cluster_from_error(self, error_name: str, error_value: str, traceback: list) -> bool:
         """
@@ -186,11 +183,12 @@ class YeeduNotebookRunOperator:
         Update to the next cluster and restart notebook execution.
         Does NOT create new notebook - that's handled by main execution loop.
         """
-        if not self.cluster_ids or self.current_cluster_index >= len(self.cluster_ids) - 1:
+        next_index = self._next_cluster_index() if self.cluster_ids else None
+        if next_index is None:
             return False
 
         try:
-            self.current_cluster_index += 1
+            self.current_cluster_index = next_index
             new_cluster_id = self.cluster_ids[self.current_cluster_index]
 
             # Track attempted clusters for email notifications
@@ -205,8 +203,12 @@ class YeeduNotebookRunOperator:
             self.log.info(
                 f"Bumping to cluster {new_cluster_id} (index {self.current_cluster_index})")
 
-            # Update notebook cluster configuration
-            self.hook.update_notebook_cluster(self.notebook_id, new_cluster_id)
+            # For standalone DAGs: persist working cluster to notebook record for cross-run memory
+            # For pipeline DAGs: Cluster Promotion handles persistence safely
+            if not self.use_master_token_flow:
+                self.log.info(
+                    f"Persisting cluster {new_cluster_id} to notebook {self.notebook_id} record for future standalone runs")
+                self.hook.update_notebook_cluster(self.notebook_id, new_cluster_id)
 
             # Reset state for new run - DON'T create notebook here, main loop will handle it
             self.should_bump_cluster = False
@@ -219,46 +221,44 @@ class YeeduNotebookRunOperator:
             self.log.error(f"Failed to bump cluster: {e}")
             return False
 
-    def save_pending_outputs(self, reason: str = "") -> bool:
-        """
-        Save pending cell outputs before state changes.
-
-        Args:
-            reason: Description of why outputs are being saved (for logging)
-
-        Returns:
-            bool: True if outputs were saved, False if no outputs to save
-        """
-        if not self.cell_output_data:
-            self.log.debug(
-                f"No pending outputs to save{' (' + reason + ')' if reason else ''}")
-            return False
-
-        output_count = len(self.cell_output_data)
-        self.log.info(
-            f"Saving {output_count} pending output(s){' - ' + reason if reason else ''}")
-
-        try:
-            self.update_notebook_cells()
-            self.log.info(f"Successfully saved {output_count} output(s)")
-            return True
-        except Exception as e:
-            self.log.error(f"Failed to save pending outputs: {e}")
-            return False
-
-    def create_notebook_instance(self):
+    def create_notebook_instance(self, context=None):
         try:
             data = {
                 "notebook_id": self.notebook_id,
                 "is_background": True
             }
+            if self.cluster_ids and self.current_cluster_index >= 0:
+                data['cluster_id'] = self.cluster_ids[self.current_cluster_index]
+            elif self.task_cluster_id is not None:
+                data['cluster_id'] = self.task_cluster_id
+            # else: no override — notebook runs on its configured default cluster
             if self.arguments:
                 data['arguments'] = self.arguments
             if self.conf:
                 data['conf'] = self.conf
+                
+            # Add context values
+            if context:
+                ti = context.get('ti')
+                if ti:
+                    data['task_name'] = ti.task_id
+                    data['dag_id'] = ti.dag_id
+                    data['dag_run_id'] = ti.run_id
+                    data['task_instance_id'] = str(ti.id) if ti.id else None  # Convert UUID to string
+                    data['try_number'] = ti.try_number
+                    map_index = getattr(ti, "map_index", -1)
+                    data['map_index'] = -1 if map_index is None else map_index
+
+            self.log.info(
+                "Starting notebook %s for task '%s', attempt %s%s.",
+                data.get('notebook_id'),
+                data.get('task_name'),
+                data.get('try_number'),
+                f", loop item {data['map_index']}" if (data.get('map_index') is not None and data['map_index'] >= 0) else "",
+            )
+                    
             post_url = self.base_url + \
                 f'workspace/{self.workspace_id}/notebook/run'
-            data = data
 
             response = self.hook._api_request("POST", post_url, data)
 
@@ -334,14 +334,7 @@ class YeeduNotebookRunOperator:
                     return
 
                 if notebook_status in TERMINAL_STATES:
-                    notebook_run_url = (
-                        f"{self.base_url}tenant/{self.tenant_id}/workspace/{self.workspace_id}"
-                        f"/spark/run/{self.run_id}/run-logs?log_type=stderr"
-                    ).replace(f":{self.restapi_port}/api/v1", "")
-                    raise AirflowException(
-                        f"Notebook is in {notebook_status} state.\n"
-                        f"Please check notebook logs for detailed error: {notebook_run_url}"
-                    )
+                    raise self._notebook_not_running_error(notebook_status)
 
                 self.log.info(
                     f"Notebook is in '{notebook_status}' state. Retrying after {NOTEBOOK_GET_STATUS_DELAY_SECONDS} seconds...")
@@ -363,7 +356,16 @@ class YeeduNotebookRunOperator:
                 time.sleep(10)
 
             for retry in range(1, max_retries + 1):
+                # A failed cell has already stopped the notebook; the caller reports the cell error
+                if not self.notebook_executed or self.should_bump_cluster:
+                    return
                 kernel_response = self.hook._api_request("POST", kernel_url)
+                # 409: the notebook run is no longer RUNNING, so its kernel can never start
+                if kernel_response.status_code == 409:
+                    notebook_status = self.check_notebook_instance_status()
+                    if notebook_status != "RUNNING":
+                        raise self._notebook_not_running_error(notebook_status)
+                    raise AirflowException(self._api_error_message(kernel_response))
                 kernel_info = kernel_response.json().get("kernel_info", {})
                 kernel_status = kernel_info.get("kernel_status")
                 self.log.info(
@@ -393,10 +395,56 @@ class YeeduNotebookRunOperator:
     def check_kernel_status(self, status: str) -> bool:
         return status in ["idle", "starting", "busy"]
 
+    def _api_error_message(self, response) -> str:
+        """error_message from a Yeedu API error response, or its raw text."""
+        try:
+            body = response.json()
+            return body.get("error_message") or body.get("message") or response.text
+        except Exception:
+            return response.text
+
+    def _notebook_failure_reason(self):
+        """Last fatal or error line from the notebook run's stderr, or None when there is none."""
+        try:
+            stderr = self.hook.get_notebook_logs(
+                self.run_id, "stderr", last_n_lines=50) or ""
+        except Exception as e:
+            self.log.warning(f"Could not read the logs of notebook run {self.run_id}: {e}")
+            return None
+        failure = re.compile(
+            r"fatal|error|exception|failed|no such file|not found|permission denied|cannot|refused", re.IGNORECASE)
+        for line in reversed(stderr.splitlines()):
+            if failure.search(line):
+                return line.strip()[:500]
+        return None
+
+    def _notebook_not_running_error(self, notebook_status):
+        """Error for a notebook run that stopped before its cells ran, with the reason from its logs."""
+        notebook_run_url = (
+            f"{self.base_url}tenant/{self.tenant_id}/workspace/{self.workspace_id}"
+            f"/run/{self.run_id}/run-logs?log_type=stderr"
+        ).replace(f":{self.restapi_port}/api/v1", ":5173")
+        reason = self._notebook_failure_reason()
+        return AirflowException(
+            f"Notebook is in {notebook_status} state{': ' + reason if reason else '.'}\n"
+            f"Please check notebook logs for detailed error: {notebook_run_url}"
+        )
+
+    def _cell_error_message(self):
+        """The error of the failed cell, or None (CleanExit from dbutils.notebook.exit() is not a failure)."""
+        if self.error_name and self.error_name != "CleanExit":
+            return f"{self.error_name} - {self.error_value}"
+        return None
+
     def get_websocket_token(self):
         try:
             # Use the hook's headers instead of importing from module level
-            token = self.hook.get_headers().get("Authorization").split(" ")[1]
+            auth_header = self.hook.get_headers().get("Authorization") or ""
+            auth_parts = auth_header.split(" ")
+            if len(auth_parts) < 2 or not auth_parts[1]:
+                raise ValueError(
+                    "Authorization header is missing or malformed")
+            token = auth_parts[1]
             proxy_url = (
                 self.base_url
                 + f"workspace/{self.workspace_id}/notebook/run/{self.run_id}/kernel/ws"
@@ -1348,6 +1396,9 @@ class YeeduNotebookRunOperator:
                 self.log.warning(f"Failed to close HTTP session: {e}")
 
     def execute(self, context: dict):
+        user_token_id = None
+        use_master_token_flow = False
+
         try:
             ti = context['ti']
 
@@ -1357,17 +1408,52 @@ class YeeduNotebookRunOperator:
             if self.conf is None:
                 self.conf = []
 
-            self.conf.append(f"spark.yeedu.dag_id={ti.dag_id}")
-            self.conf.append(f"spark.yeedu.dag_run_id={ti.run_id}")
-            self.conf.append(f"spark.yeedu.task_id={ti.task_id}")
-            self.conf.append(f"spark.yeedu.map_index={ti.map_index}")
+            # Check if connection_id is provided for traditional auth flow
+            if self.connection_id:
+                # Traditional flow: Use connection credentials to login
+                self.log.info("Using connection-based authentication flow")
+                self.hook.yeedu_login(context)
+            else:
+                # Pipeline flow: Use master token to create per-task user token
+                self.log.info("Using master token authentication flow for pipeline")
+                use_master_token_flow = True
 
-            self.hook.yeedu_login(context)
+                # 1. Extract username, dag_id from context/DAG params
+                username, dag_id = self.hook._get_username_dagid_from_context(context)
+                if not username:
+                    raise AirflowException("Could not identify the user who runs this pipeline.")
+
+                # 2. Get tenant_id from workspace (workspace_id is prefix of dag_id)
+                workspace_id = dag_id.split("_")[0] if dag_id else None
+                if not workspace_id:
+                    raise AirflowException("Could not identify the workspace of this pipeline.")
+
+                workspace_details = self.hook.get_workspace_details(int(workspace_id))
+                tenant_id = workspace_details.get('tenant_id')
+                if not tenant_id:
+                    raise AirflowException("tenant_id not found in workspace details")
+
+                # 3. Create user token using master token
+                self.log.info(f"Creating user token for username: {username}, tenant_id: {tenant_id}")
+                token_response = self.hook.create_user_token(username, tenant_id)
+                user_token_id = token_response.get('token_id')
+                user_token = token_response.get('token')
+
+                if not user_token:
+                    raise AirflowException("Failed to retrieve user token from response")
+
+                # 4. Update headers with user token
+                self.hook.set_headers({'Authorization': f'Bearer {user_token}'})
+                self.hook.session.headers.update(self.hook.get_headers())
+
+            # Store for use in _update_cluster_and_restart() and promotion logic
+            self.use_master_token_flow = use_master_token_flow
 
             # Initialize cluster usage if cluster_ids provided
             if self.cluster_ids:
                 self.log.info(
                     f"Cluster bump enabled, planned clusters in order: {self.cluster_ids}")
+                self.usable_cluster_ids = self.hook.get_workspace_cluster_ids(self.workspace_id)
                 self.log.info(
                     "Starting execution on the notebook's existing cluster configuration")
 
@@ -1378,9 +1464,12 @@ class YeeduNotebookRunOperator:
                     if self.cluster_ids and self.current_cluster_index >= 0:
                         current_cluster_id = self.cluster_ids[self.current_cluster_index]
                         self.log.info(
-                            f"Cluster bump attempt {self.current_cluster_index + 1}/{len(self.cluster_ids)}: executing notebook on cluster {current_cluster_id}")
-                        self.hook.update_notebook_cluster(
-                            self.notebook_id, current_cluster_id)
+                            f"Cluster bump attempt {len(self.clusters_tried)}: executing notebook on cluster {current_cluster_id} (fallback {self.current_cluster_index + 1} of {len(self.cluster_ids)})")
+                        # For standalone DAGs: persist working cluster to notebook record for cross-run memory
+                        # For pipeline DAGs: cluster promotion handles persistence safely
+                        if not self.use_master_token_flow:
+                            self.hook.update_notebook_cluster(
+                                self.notebook_id, current_cluster_id)
                     elif self.cluster_ids:
                         self.log.info(
                             "Executing notebook on its existing cluster configuration")
@@ -1388,7 +1477,9 @@ class YeeduNotebookRunOperator:
                         self.log.info(
                             "Executing notebook (no cluster bump configured)")
 
-                    self.create_notebook_instance()
+                    self.create_notebook_instance(context)
+                    if self.cluster_ids:
+                        self.clusters_tried.append(self._attempt_cluster_id())
                     self.ws = self.connect_websocket()
                     rel.dispatch()
                     time.sleep(5)
@@ -1448,6 +1539,10 @@ class YeeduNotebookRunOperator:
                             break
 
                         time.sleep(10)
+
+                        # A cell may have failed and stopped the notebook while we slept
+                        if self.should_bump_cluster or not self.notebook_executed:
+                            continue
 
                         self.log.info(
                             f"Waiting for {len(self.notebook_cells)} cell(s) to finish execution.")
@@ -1509,10 +1604,27 @@ class YeeduNotebookRunOperator:
                         self.cells_with_saved_outputs = set()
                         # Reset execution state for fresh start
                         self.notebook_executed = True
+                        self.error_name = None
+                        self.error_value = None
                         continue
 
                     # If execution was successful, stop the cluster bumping loop
                     if self.notebook_executed:
+                        if self.use_master_token_flow and self.current_cluster_index >= 0 and self.cluster_ids:
+                            bumped_cluster_id = self.cluster_ids[self.current_cluster_index]
+                            dag_id_str = context.get('ti') and context['ti'].dag_id
+                            parts = dag_id_str.split("_") if dag_id_str else []
+                            pipeline_id = int(parts[1]) if len(parts) == 2 else None
+                            task_key = context['ti'].task_id if context.get('ti') else None
+                            if pipeline_id and task_key:
+                                clusters_tried = [cid for cid in self.clusters_tried if cid is not None]
+                                try:
+                                    self.hook.promote_pipeline_task_cluster(
+                                        self.workspace_id, pipeline_id, task_key,
+                                        bumped_cluster_id, clusters_tried, self.usable_cluster_ids)
+                                except Exception as promote_err:
+                                    self.log.warning(
+                                        f"Cluster promotion failed (non-fatal, notebook succeeded): {promote_err}")
                         time.sleep(5)
                         self.stop_notebook()
                         return 0
@@ -1557,7 +1669,7 @@ class YeeduNotebookRunOperator:
                     # Check if we should try cluster bump for this error
                     if (
                         self.cluster_ids
-                        and self.current_cluster_index < len(self.cluster_ids) - 1
+                        and self._next_cluster_index() is not None
                         and (
                             self._should_bump_cluster_from_logs(
                                 self.run_id) if self.run_id else False
@@ -1568,19 +1680,34 @@ class YeeduNotebookRunOperator:
                         if self._update_cluster_and_restart():
                             self.log.info(
                                 "Cluster bump applied after exception, retrying execution")
+                            self.cluster_bumped_successfully = False
+                            # Reset execution state for a clean start on the next cluster
+                            self.notebook_executed = True
+                            self.error_name = None
+                            self.error_value = None
+                            self.cell_output_data = []
+                            self.execution_times = {}
+                            self.notebook_cells = {}
+                            self.notebook_json = {}
                             continue
 
                     # Re-raise if no cluster bump available or bump failed
                     raise e
 
             # If we exhausted all clusters without success
-            if self.cluster_ids and self.current_cluster_index >= len(self.cluster_ids) - 1:
+            if self.cluster_ids and self._next_cluster_index() is None:
                 self.log.error(
                     "Cluster bump exhausted all configured clusters without success")
                 raise AirflowException(
                     f"Notebook execution failed on existings cluster and all {len(self.cluster_ids)} bump clusters")
 
         except Exception as e:
+            # A failed cell is the real cause; anything raised after it (kernel status, websocket) is a side effect
+            cell_error = self._cell_error_message()
+            if cell_error and cell_error not in str(e):
+                self.log.error(f"Notebook execution failed with error:  {cell_error}")
+                self.log.info(f"Error raised after the cell failed: {e}")
+                raise AirflowException(cell_error) from e
             self.log.error(f"Notebook execution failed with error:  {e}")
             # Capture error summary for email notifications
             self.last_error_summary = self._build_error_summary()
@@ -1597,13 +1724,20 @@ class YeeduNotebookRunOperator:
                     "STOPPING"
                 ]:
                     self.exit_notebook(f"Exiting notebook from finally block.")
-            # Only logout for LDAP or AAD
+
+            # Cleanup: handle auth cleanup based on flow type
             try:
-                auth_type = self.hook.yeedu_auth_type
-                if auth_type in ["LDAP", "AAD"]:
-                    self.hook.yeedu_logout()
+                if use_master_token_flow and user_token_id:
+                    # Pipeline flow: Delete the user token created for this task
+                    self.log.info(f"Deleting user token with id: {user_token_id}")
+                    self.hook.delete_user_token(user_token_id)
+                else:
+                    # Traditional flow: Logout if using LDAP or AAD
+                    auth_type = self.hook.yeedu_auth_type
+                    if auth_type in ["LDAP", "AAD"]:
+                        self.hook.yeedu_logout()
             except Exception as e:
-                self.log.warning(f"Logout skipped or failed: {e}")
+                self.log.warning(f"Auth cleanup skipped or failed: {e}")
 
             self.cleanup()
             self.log.info("Cleanup completed in finally block.")

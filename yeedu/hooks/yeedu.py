@@ -60,9 +60,16 @@ class YeeduHook(BaseHook):
         self.conf_id = conf_id
         self.workspace_id = workspace_id
         self.connection_id = connection_id
-        self.connection = self.get_connection(self.connection_id)
         self.base_url: str = base_url
         self.token_variable_name = token_variable_name
+
+        # For pipeline flow, connection_id will be None - use master token connection for SSL config
+        if self.connection_id:
+            self.connection = self.get_connection(self.connection_id)
+        else:
+            # Use master token connection for SSL configuration in pipeline flow
+            self.connection = self.get_connection("yeedu_master_token")
+
         self.YEEDU_SSL_CERT_FILE = self.connection.extra_dejson.get(
             'YEEDU_SSL_CERT_FILE')
         self.YEEDU_AIRFLOW_VERIFY_SSL = self.connection.extra_dejson.get(
@@ -95,29 +102,22 @@ class YeeduHook(BaseHook):
 
                 # check for the ssl cert dir
                 if not self.YEEDU_SSL_CERT_FILE:
-                    self.log.error(
-                        f"SSL verification is enabled but [YEEDU_AIRFLOW_VERIFY_SSL (default: true)] is not provided")
-                    raise AirflowException(
-                        f"SSL verification is enabled [YEEDU_AIRFLOW_VERIFY_SSL (default: true)] but YEEDU_SSL_CERT_FILE is not provided")
+                    self.log.error("SSL verification is on but no certificate file is configured. Contact your administrator.")
+                    raise AirflowException("SSL verification is on but no certificate file is configured. Contact your administrator.")
                 else:
                     # check if the file exists or not
                     if os.path.isfile(self.YEEDU_SSL_CERT_FILE):
                         return self.YEEDU_SSL_CERT_FILE
                     else:
-                        self.log.error(
-                            f"Provided YEEDU_SSL_CERT_FILE: {self.YEEDU_SSL_CERT_FILE} does not exist")
-                        raise AirflowException(
-                            f"Provided YEEDU_SSL_CERT_FILE: {self.YEEDU_SSL_CERT_FILE} does not exist")
+                        self.log.error(f"SSL certificate file '{self.YEEDU_SSL_CERT_FILE}' does not exist. Contact your administrator.")
+                        raise AirflowException(f"SSL certificate file '{self.YEEDU_SSL_CERT_FILE}' does not exist. Contact your administrator.")
             elif self.YEEDU_AIRFLOW_VERIFY_SSL == 'false':
-                self.log.info(
-                    "SSL verification is disabled, as YEEDU_AIRFLOW_VERIFY_SSL is set to false")
+                self.log.info("SSL verification is disabled.")
                 return False
 
             else:
-                self.log.error(
-                    f"Invalid value for YEEDU_AIRFLOW_VERIFY_SSL: '{self.YEEDU_AIRFLOW_VERIFY_SSL}'. Must be 'true' or 'false'")
-                raise AirflowException(
-                    f"Invalid value for YEEDU_AIRFLOW_VERIFY_SSL: '{self.YEEDU_AIRFLOW_VERIFY_SSL}'. Must be 'true' or 'false'")
+                self.log.error(f"SSL verification setting '{self.YEEDU_AIRFLOW_VERIFY_SSL}' is not valid. Contact your administrator.")
+                raise AirflowException(f"SSL verification setting '{self.YEEDU_AIRFLOW_VERIFY_SSL}' is not valid. Contact your administrator.")
 
         except Exception as e:
             self.log.error(f"SSL verification configuration failed: {e}")
@@ -143,9 +143,9 @@ class YeeduHook(BaseHook):
                     "The authentication type is set to Azure_SSO. Please provide a token to schedule jobs or notebooks.")
         else:
             raise AirflowException(
-                f"The current AirflowOperator only supports LDAP, AAD, and Azure_SSO authentication types, but received {auth_type}.")
+                f"Authentication type '{auth_type}' is not supported. Supported types: LDAP, AAD, AZURE_SSO.")
 
-    def _api_request(self, method: str, url: str, data=None, params: Optional[Dict] = None, max_attempts: int = 5, delay: int = 20, skip_retry: bool = False) -> requests.Response:
+    def _api_request(self, method: str, url: str, data=None, params: Optional[Dict] = None, max_attempts: int = 5, delay: int = 20, skip_retry: bool = False, headers: Optional[Dict] = None) -> requests.Response:
         """
         Makes an HTTP request to the Yeedu API with retries.
 
@@ -156,16 +156,22 @@ class YeeduHook(BaseHook):
         :param max_attempts: Maximum number of retry attempts.
         :param delay: Delay between retries in seconds.
         :param skip_retry: If True, skip the retry logic and return the response directly.
+        :param headers: Optional custom headers (overrides default headers if provided).
         :return: The API response.
         :raises AirflowException: If continuous request failures reach the threshold.
         """
         attempts_failure: int = 0
         response = None
+        # Reason for the most recent failed attempt, added to the final error
+        last_error: Optional[str] = None
 
         # Ensure session headers are up to date before each request
         if self.auth_token and 'Authorization' not in self.session.headers:
             self.session.headers.update(
                 {'Authorization': f"Bearer {self.auth_token}"})
+
+        # Use custom headers if provided, otherwise use default headers
+        request_headers = headers if headers is not None else self.get_headers()
 
         try:
             # Single attempt if skip_retry is True
@@ -173,7 +179,7 @@ class YeeduHook(BaseHook):
                 response = self.session.request(
                     method=method,
                     url=url,
-                    headers=self.get_headers(),
+                    headers=request_headers,
                     json=data,
                     params=params,
                     timeout=self.request_timeout
@@ -189,7 +195,7 @@ class YeeduHook(BaseHook):
                     response = self.session.request(
                         method=method,
                         url=url,
-                        headers=self.get_headers(),
+                        headers=request_headers,
                         json=data,
                         params=params,
                         timeout=self.request_timeout
@@ -202,23 +208,25 @@ class YeeduHook(BaseHook):
                         return response
                     else:
                         attempts_failure += 1
+                        last_error = f"status {response.status_code}: {response.text}"
                         self.log.warning(
                             f"API request failed with status {response.status_code}: {response.text} (attempt {attempts_failure}/{max_attempts})")
-
-                        self.log.info(f"Retrying in {delay} seconds...")
-                        time.sleep(delay)
 
                 except Exception as e:
                     last_request_exc = e
                     attempts_failure += 1
+                    last_error = f"{type(e).__name__}: {e}"
                     self.log.warning(
                         f"API request failed due to exception: {e} (attempt {attempts_failure}/{max_attempts})")
+
+                # No wait after the final attempt
+                if attempts_failure < max_attempts:
                     self.log.info(f"Retrying in {delay} seconds...")
                     time.sleep(delay)
 
             error_message = f"API request failed after {max_attempts} attempts"
-            if response is not None:
-                error_message += f": {response.text}"
+            if last_error:
+                error_message += f". Last error: {last_error}"
 
             raise AirflowException(error_message) from last_request_exc
 
@@ -310,7 +318,7 @@ class YeeduHook(BaseHook):
                     return token
             else:
                 raise AirflowException(
-                    f"The current AirflowOperator only supports LDAP, AAD, and Azure_SSO authentication types, but received {auth_type}.")
+                    f"Authentication type '{auth_type}' is not supported. Supported types: LDAP, AAD, AZURE_SSO.")
         except Exception as e:
             self.log.error(f"Login to Yeedu failed: {e}")
             raise AirflowException(e)
@@ -378,31 +386,69 @@ class YeeduHook(BaseHook):
         health_check_url: str = self.base_url + f'healthCheck'
         return self._api_request('GET', health_check_url)
 
-    def submit_job(self, job_id: str, arguments: str = None, conf: List[str] = None) -> int:
+    def submit_job(self, job_id: str, task_cluster_id: int = None, is_background: bool = True, 
+                   arguments: str = None, conf: List[str] = None, 
+                   task_name: str = None, dag_id: str = None, dag_run_id: str = None, 
+                   task_instance_id: str = None, try_number: int = None,
+                   map_index: int = None) -> int:
         """
         Submits a job to Yeedu.
 
         :param job_id: The job ID.
+        :param task_cluster_id: Optional cluster ID to run the job on
+        :param is_background: Whether this is a background job (default: True)
         :param arguments: Optional arguments to pass to the job
         :param conf: Optional configuration for the job
+        :param task_name: Optional task name
+        :param dag_id: Optional DAG ID
+        :param dag_run_id: Optional DAG run ID
+        :param task_instance_id: Optional task instance ID
+        :param try_number: Optional try number
         :return: The ID of the submitted job.
         """
 
         try:
             job_url: str = self.base_url + \
                 f'workspace/{self.workspace_id}/spark/job/run'
-            data: dict = {'job_id': job_id}
+            data: dict = {
+                'job_id': job_id,
+                'is_background': is_background
+            }
 
+            if task_cluster_id is not None:
+                data['cluster_id'] = task_cluster_id
             if arguments is not None:
                 data['arguments'] = arguments
             if conf is not None:
                 data['conf'] = conf
+            if task_name is not None:
+                data['task_name'] = task_name
+            if dag_id is not None:
+                data['dag_id'] = dag_id
+            if dag_run_id is not None:
+                data['dag_run_id'] = dag_run_id
+            if task_instance_id is not None:
+                data['task_instance_id'] = task_instance_id
+            if try_number is not None:
+                data['try_number'] = try_number
+            if map_index is None:
+                map_index = -1
+            data['map_index'] = map_index
+
+            self.log.info(
+                "Submitting job %s for task '%s', attempt %s%s.",
+                data.get('job_id'),
+                data.get('task_name'),
+                data.get('try_number'),
+                f", loop item {data['map_index']}" if (data.get('map_index') is not None and data['map_index'] >= 0) else "",
+            )
 
             response = self._api_request('POST', job_url, data)
             api_status_code = response.status_code
+            response_json = response.json()
+            
             if api_status_code == 200:
-                response_json = response.json()
-                run_id = response.json().get('run_id')
+                run_id = response_json.get('run_id')
                 if run_id:
                     return run_id
                 else:
@@ -456,12 +502,13 @@ class YeeduHook(BaseHook):
         except Exception as e:
             raise AirflowException(e)
 
-    def kill_job(self, run_id: int):
+    def kill_job(self, run_id: int, skip_retry: bool = False):
         try:
             job_kill_url = self.base_url + \
                 f'workspace/{self.workspace_id}/spark/job/run/stop/{run_id}'
             self.log.info(f"Attempting to stop job with run ID {run_id}")
-            response = self._api_request('POST', job_kill_url)
+            response = self._api_request(
+                'POST', job_kill_url, skip_retry=skip_retry)
             if response.status_code == 201:
                 self.log.info(f"Successfully stopped job with run ID {run_id}")
         except Exception as e:
@@ -636,3 +683,464 @@ class YeeduHook(BaseHook):
             self.log.warning(
                 f"Failed to fetch job workflow errors for run {run_id}: {e}")
             raise AirflowException(e)
+            
+    def get_master_token(self) -> str:
+        """Retrieve master token from 'yeedu_master_token' Airflow connection"""
+        conn = BaseHook.get_connection("yeedu_master_token")
+        return conn.password
+
+    def create_user_token(self, username: str, tenant_id: str) -> dict:
+        """
+        Create user token using master token
+        POST /api/v1/user/token
+        with username and tenant_id
+        Returns: {'token_id': ..., 'token': ...}
+        """
+        url = self.base_url + "user/token"
+        master_token = self.get_master_token()
+        custom_headers = {
+            'accept': 'application/json',
+            'Content-Type': 'application/json',
+            'Connection': 'close',
+            'Authorization': f'Bearer {master_token}'
+        }
+        payload = {"username": username, "tenant_id": tenant_id}
+        resp = self._api_request('POST', url, data=payload, headers=custom_headers)
+        if resp.status_code in [200, 201]:
+            return resp.json()
+        else:
+            raise AirflowException(
+                f"Failed to create user token. Status: {resp.status_code}, Body: {resp.text}")
+
+    def delete_user_token(self, token_id: str):
+        """
+        Delete user token using the generated user token (from session auth)
+        DELETE /api/v1/user/token/{token_id}
+        """
+        url = self.base_url + f"user/token/{token_id}"
+        resp = self._api_request('DELETE', url, skip_retry=True)
+        if resp.status_code not in [200, 201, 204]:
+            self.log.warning(
+                f"Failed to delete user token. Status: {resp.status_code}, Body: {resp.text}")
+        
+    def get_workspace_details(self, workspace_id: int) -> dict:
+        """
+        Fetch workspace details to get tenant_id
+        GET /api/v1/workspace?workspace_id={workspace_id}
+        Returns: {'tenant_id': ..., ...}
+        """
+        self.log.debug(f"Fetching details for workspace {workspace_id}")
+        url = self.base_url + "workspace"
+        self.log.debug(f"Workspace details URL: {url}")
+        params = {"workspace_id": workspace_id}
+        self.log.debug(f"Workspace details params: {params}")
+        master_token = self.get_master_token()
+        custom_headers = {
+            'accept': 'application/json',
+            'Content-Type': 'application/json',
+            'Connection': 'close',
+            'Authorization': f'Bearer {master_token}'
+        }
+        resp = self._api_request('GET', url, params=params, headers=custom_headers)
+        if resp.status_code == 200:
+            return resp.json()
+        else:
+            raise AirflowException(
+                f"Failed to fetch workspace details. Status: {resp.status_code}, Body: {resp.text}")
+        
+    def _get_username_dagid_from_context(self, context):
+        dag = context.get('dag')
+        dag_run = context.get('dag_run')
+        
+        # Try runtime config first
+        username = dag_run.conf.get('owner') if dag_run else None
+        
+        # Fallback to default_args
+        if not username:
+            username = dag.default_args.get('owner') if dag else None
+            
+        dag_id = dag.dag_id if dag else None
+
+        return username, dag_id
+
+    # -------------------------------------------------------------------------
+    # Phase 4 — Pipeline cluster promotion helpers
+    # -------------------------------------------------------------------------
+
+    def get_workspace_cluster_ids(self, workspace_id: int):
+        """
+        Clusters the workspace can run on: attached to it and enabled (the list the pipeline UI offers).
+        Returns a set of cluster ids, or None when the list could not be read (then no cluster is skipped for it).
+        """
+        url = self.base_url + f"ac/workspace/{workspace_id}/clusters"
+        try:
+            resp = self._api_request('GET', url, params={'enable': 'true', 'all': 'true'}, max_attempts=2, delay=5)
+            if resp.status_code != 200:
+                raise AirflowException(f"status {resp.status_code}: {resp.text}")
+            return {
+                int(row['cluster_info']['cluster_id'])
+                for row in resp.json() or []
+                if (row.get('cluster_info') or {}).get('cluster_id') is not None
+            }
+        except Exception as e:
+            self.log.warning(f"Could not read the clusters of workspace {workspace_id}; no fallback cluster is skipped for availability: {e}")
+            return None
+
+    def get_run_cluster_id(self, run_id: int, run_type: str):
+        """Cluster a job run ('job') or notebook run ('notebook') ran on, or None if it cannot be read."""
+        try:
+            if run_type == 'notebook':
+                resp = self._api_request('GET', self.base_url + f"workspace/{self.workspace_id}/notebook/run/{run_id}", max_attempts=2, delay=5)
+                conf = resp.json().get('notebook_conf') if resp.status_code == 200 else None
+            else:
+                resp = self.get_job_status(run_id)
+                conf = resp.json().get('job_conf') if resp.status_code == 200 else None
+            cluster_id = ((conf or {}).get('cluster_info') or {}).get('cluster_id')
+            return int(cluster_id) if cluster_id is not None else None
+        except Exception as e:
+            self.log.warning(f"Could not read the cluster of run {run_id}: {e}")
+            return None
+
+    def next_fallback_cluster_index(self, cluster_ids: list, start_index: int, clusters_tried: list, usable_cluster_ids=None):
+        """
+        Index of the next fallback cluster to try, from start_index on, or None when none is left.
+        Skips a cluster an earlier attempt already ran on, and one the workspace can no longer use
+        (detached or disabled); each skip is logged so the run log says why a listed cluster was not used.
+        Example: own cluster 1086 failed, cluster_ids=[1086, 1096, 1109], 1109 detached → 1086 skipped, 1096 tried.
+        """
+        tried = set(clusters_tried or [])
+        for index in range(max(start_index, 0), len(cluster_ids or [])):
+            cluster_id = cluster_ids[index]
+            if cluster_id in tried:
+                self.log.info(f"Skipping fallback cluster {cluster_id}: an earlier attempt of this task already ran on it")
+                continue
+            if usable_cluster_ids is not None and cluster_id not in usable_cluster_ids:
+                self.log.info(f"Skipping fallback cluster {cluster_id}: it is no longer available to workspace {self.workspace_id} (detached or disabled)")
+                continue
+            return index
+        return None
+
+    def get_pipeline(self, workspace_id: int, pipeline_id: int) -> dict:
+        """Fetch the current pipeline spec (GET /workspace/{workspace_id}/pipeline/{pipeline_id})."""
+        url = self.base_url + f"workspace/{workspace_id}/pipeline/{pipeline_id}"
+        resp = self._api_request('GET', url)
+        if resp.status_code == 200:
+            return resp.json()
+        raise AirflowException(
+            f"Failed to GET pipeline {pipeline_id}. Status: {resp.status_code}, Body: {resp.text}")
+
+    def update_pipeline(self, workspace_id: int, pipeline_id: int, edit_pipeline_body: dict) -> dict:
+        """Update the pipeline spec (PUT /workspace/{workspace_id}/pipeline/{pipeline_id})."""
+        url = self.base_url + f"workspace/{workspace_id}/pipeline/{pipeline_id}"
+        resp = self._api_request('PUT', url, data=edit_pipeline_body)
+        if resp.status_code in [200, 201]:
+            return resp.json()
+        raise AirflowException(
+            f"Failed to PUT pipeline {pipeline_id}. Status: {resp.status_code}, Body: {resp.text}")
+
+    # Task types that can hold a task_cluster_id / cluster_ids.
+    # condition_task, switch_case_task, for_each_task, sleep_task, run_job_task
+    # are CLUSTER_ID_RESTRICTED in the REST API and therefore cannot be
+    # promotion targets. Only these five types can ever trigger cluster bumps.
+    _PROMOTABLE_TASK_TYPES = {
+        'notebook_task', 'spark_jar_task', 'spark_python_task',
+        'spark_scala_task', 'sql_task',
+    }
+
+    @staticmethod
+    def _rebuild_email_notifications(notifications_list, has_on_start=False):
+        """
+        Convert the GET pipeline_notifications / task_notifications array format
+        into the PUT email_notifications dict format.
+
+        GET shape  : [{emails: [...], notification_event_type: {name: "On Success"}}, ...]
+        PUT shape  : {on_success: [...], on_failure: [...]}   (pipeline-level)
+                     {on_start: [...], on_success: [...], on_failure: [...]} (task-level)
+        """
+        result = {}
+        for notif in (notifications_list or []):
+            event_name = (notif.get('notification_event_type') or {}).get('name', '')
+            emails = notif.get('emails') or []
+            if not emails:
+                continue
+            if event_name == 'On Start' and has_on_start:
+                result['on_start'] = emails
+            elif event_name == 'On Success':
+                result['on_success'] = emails
+            elif event_name == 'On Failure':
+                result['on_failure'] = emails
+        return result or None
+
+    @staticmethod
+    def _strip_pipeline_params(task_params: dict, pipeline_params: dict) -> dict:
+        """
+        Return only the task-specific subset of task_params.
+
+        Airflow automatically merges DAG-level params (pipeline.params) into every
+        task's params at DAG load time, so the GET response's task.parameters
+        contains the full merged set.  Before writing them back in a PUT body we
+        strip any key whose value is *identical* to the pipeline-level value —
+        those came from the merge, not from the original task definition.
+
+        Keys where the task intentionally overrides a pipeline param with a
+        *different* value (e.g. a Jinja template string like
+        ``{{ job.parameters.env }}``) are preserved.
+        """
+        if not task_params or not pipeline_params:
+            return task_params
+        return {k: v for k, v in task_params.items()
+                if k not in pipeline_params or pipeline_params[k] != v}
+
+    def _build_edit_pipeline_from_get_response(self, pipeline_response: dict) -> dict:
+        """
+        Convert the GET /pipeline/{id} response shape into the PUT request body shape.
+
+        The GET response uses nested objects (task_cluster, task_run_condition,
+        spark_job_id, pipeline_notifications, task_notifications); the PUT body
+        uses flat fields (task_cluster_id, run_if, job_id, email_notifications).
+
+        PUT now requires tasks/tags/params/max_active_runs/is_paused/schedule_cron/
+        email_notifications on every request — the REST API no longer preserves
+        omitted fields, it clears them. So this always emits all seven, using GET's
+        value where present and the field's empty form ([] / {} / null) otherwise.
+        schedule_timezone has no server-side fallback either, so it's round-tripped
+        too whenever GET has one, to avoid silently clearing it on every edit.
+
+        Fields injected into the GET response by the service layer (from Airflow):
+          - Pipeline: schedule_cron, is_paused, max_active_runs, tags, params
+          - Task / for-each inner task: retries, retry_delay, parameters
+        All of these are round-tripped correctly.
+
+        Pipeline-level fields stored in the DB and returned directly from GET:
+          - default_start_date, end_date, schedule_timezone
+
+        Task parameters in the GET response are the Airflow-merged set
+        (pipeline.params + task-specific params, task wins on conflict).
+        _strip_pipeline_params() restores the original task-specific-only subset
+        before the PUT body is sent, preventing pipeline-param drift on promotions.
+        """
+        pipeline = pipeline_response.get('pipeline', {})
+        tasks = pipeline_response.get('tasks', []) or []
+        pipeline_params = pipeline.get('params') or {}
+
+        # is_paused/max_active_runs/tags/params are only ever absent together,
+        # when the GET response's Airflow-DAG-details merge didn't happen (DAG
+        # not parsed yet, or Airflow unreachable at GET time) — see
+        # services/PipelineService.js getPipelineById's early return. In that
+        # case we can't tell "genuinely empty" apart from "unknown", so refuse
+        # rather than silently sending values (e.g. is_paused=False,
+        # max_active_runs=1) that could reset real pipeline state.
+        if pipeline.get('is_paused') is None:
+            raise AirflowException(
+                f"Pipeline {pipeline.get('pipeline_id')} is still being set up. Try again in a minute."
+            )
+
+        edit_tasks = []
+        for task in tasks:
+            task_cluster = task.get('task_cluster') or {}
+            depends_on_raw = task.get('depends_on') or []
+
+            raw_params = task.get('parameters') or {}
+            task_specific_params = self._strip_pipeline_params(raw_params, pipeline_params) or None
+
+            edit_task = {
+                'task_key': task['name'],
+                'run_if': (task.get('task_run_condition') or {}).get('name'),
+                'task_cluster_id': task_cluster.get('cluster_id'),
+                'cluster_ids': task.get('cluster_ids'),
+                # retries / retry_delay / parameters are injected into the GET
+                # response by the service layer from Airflow DAG task data.
+                'retries': task.get('retries'),
+                'retry_delay': task.get('retry_delay'),
+                'parameters': task_specific_params,
+                'depends_on': [
+                    ({'task_key': d['task_name']} if d.get('outcome') is None
+                     else {'task_key': d['task_name'], 'outcome': d['outcome']})
+                    for d in depends_on_raw if d.get('task_name')
+                ],
+            }
+
+            # Reconstruct task-level email_notifications from task_notifications
+            # (stored in pipeline_task_notification table, returned per-task in GET)
+            task_email = self._rebuild_email_notifications(
+                task.get('task_notifications'), has_on_start=True)
+            if task_email:
+                edit_task['email_notifications'] = task_email
+
+            # Map job-based task type sub-objects (GET uses spark_job_id, PUT uses job_id)
+            for t_type in ['notebook_task', 'spark_jar_task', 'spark_python_task',
+                           'spark_scala_task', 'sql_task']:
+                sub = task.get(t_type)
+                if sub and sub.get('spark_job_id'):
+                    edit_task[t_type] = {'job_id': sub['spark_job_id']}
+
+            run_job = task.get('run_job_task')
+            if run_job and run_job.get('pipeline_id'):
+                edit_task['run_job_task'] = {'pipeline_id': run_job['pipeline_id']}
+
+            # Pass control-flow task metadata through as-is (same shape in GET and PUT)
+            for t_type in ['condition_task', 'switch_case_task', 'sleep_task']:
+                if task.get(t_type) is not None:
+                    edit_task[t_type] = task[t_type]
+
+            fe = task.get('for_each_task')
+            if fe:
+                inner = fe.get('task') or {}
+                inner_cluster = (inner.get('task_cluster') or {}).get('cluster_id')
+                inner_sub = {}
+                # Job-type inner tasks (GET spark_job_id → PUT job_id)
+                for t_type in ['notebook_task', 'spark_jar_task', 'spark_python_task',
+                               'spark_scala_task', 'sql_task']:
+                    sub = inner.get(t_type)
+                    if sub and sub.get('spark_job_id'):
+                        inner_sub[t_type] = {'job_id': sub['spark_job_id']}
+                # Nested pipeline inside for_each (run_job_task — allowed in for_each)
+                inner_run_job = inner.get('run_job_task')
+                if inner_run_job and inner_run_job.get('pipeline_id'):
+                    inner_sub['run_job_task'] = {'pipeline_id': inner_run_job['pipeline_id']}
+                # sleep_task is allowed inside for_each; condition_task is restricted
+                # but the GET SQL includes it defensively for legacy data — pass through
+                for t_type in ['sleep_task', 'condition_task']:
+                    if inner.get(t_type) is not None:
+                        inner_sub[t_type] = inner[t_type]
+                raw_inner_params = inner.get('parameters') or {}
+                inner_specific_params = self._strip_pipeline_params(raw_inner_params, pipeline_params) or None
+                inner_task_dict = {
+                    'task_key': inner.get('name'),
+                    'task_cluster_id': inner_cluster,
+                    'cluster_ids': inner.get('cluster_ids'),
+                    # retries / retry_delay / parameters injected from Airflow by service
+                    'retries': inner.get('retries'),
+                    'retry_delay': inner.get('retry_delay'),
+                    'parameters': inner_specific_params,
+                    **inner_sub,
+                }
+                # Reconstruct inner task email_notifications from task_notifications
+                inner_task_email = self._rebuild_email_notifications(
+                    inner.get('task_notifications'), has_on_start=True)
+                if inner_task_email:
+                    inner_task_dict['email_notifications'] = inner_task_email
+                # Strip None values from inner task
+                inner_task_dict = {k: v for k, v in inner_task_dict.items() if v is not None}
+                edit_task['for_each_task'] = {
+                    'inputs': fe.get('inputs'),
+                    'concurrency': fe.get('concurrency'),
+                    'task': inner_task_dict,
+                }
+
+            # Strip None values — PUT body treats missing fields as "no change"
+            edit_task = {k: v for k, v in edit_task.items() if v is not None}
+            edit_tasks.append(edit_task)
+
+        # Pipeline-level email_notifications, reconstructed from pipeline_notifications
+        # (stored in pipeline_notification table, returned at top level in GET).
+        # Required on every PUT, so this is {} rather than omitted when there are none.
+        pipeline_email = self._rebuild_email_notifications(
+            pipeline_response.get('pipeline_notifications'), has_on_start=False) or {}
+
+        # These 7 fields are required on every PUT (the API no longer preserves
+        # an omitted field — it clears it), so they're always included here.
+        # tags/params only come back None when the Airflow merge didn't run at
+        # all, which is already guarded against above; schedule_cron is the one
+        # field that's legitimately None (no schedule configured) even when the
+        # merge did run, and the API accepts null for it.
+        edit_pipeline = {
+            'name': pipeline.get('name'),
+            'tasks': edit_tasks,
+            'tags': pipeline.get('tags') or [],
+            'params': pipeline.get('params') or {},
+            'max_active_runs': pipeline.get('max_active_runs'),
+            'is_paused': pipeline.get('is_paused'),
+            'schedule_cron': pipeline.get('schedule_cron'),
+            'email_notifications': pipeline_email,
+        }
+
+        # description is DB-backed and IS preserved by the API when omitted, so
+        # it's only sent when GET has a value, same as before.
+        # default_start_date/end_date/schedule_timezone are DB-backed but NOT
+        # preserved when omitted — the API nulls them out on any PUT that
+        # doesn't include them, same as the 7 required fields above — so these
+        # are round-tripped too whenever GET has a value, to avoid silently
+        # clearing them on unrelated edits (e.g. an is_paused toggle).
+        # them when GET actually has a value, same as before.
+        if pipeline.get('description') is not None:
+            edit_pipeline['description'] = pipeline['description']
+        for field in ['default_start_date', 'end_date', 'schedule_timezone']:
+            val = pipeline.get(field)
+            if val is not None:
+                edit_pipeline[field] = val
+
+        return edit_pipeline
+
+    def promote_pipeline_task_cluster(self, workspace_id: int, pipeline_id: int,
+                                      task_key: str, successful_cluster_id: int,
+                                      clusters_tried: list, usable_cluster_ids=None):
+        """
+        After a successful cluster bump in a pipeline run, persist the working cluster
+        to the pipeline task so future runs start directly on it.
+
+        clusters_tried: all clusters attempted up to and including the successful one.
+        All are removed from cluster_ids. The successful one becomes task_cluster_id.
+
+        Example: cluster_ids=[1,2,3,4], success on 3, clusters_tried=[1,2,3]
+        Result:  task_cluster_id=3, cluster_ids=[4]
+
+        usable_cluster_ids: clusters the workspace can still use. A fallback it can no longer use (detached or
+        disabled since the pipeline was saved) is removed too, because the save rejects it and it can never run.
+        """
+        self.log.info(
+            f"Promoting cluster {successful_cluster_id} to task_cluster_id "
+            f"for task '{task_key}' in pipeline {pipeline_id}. "
+            f"Clusters tried (to be removed): {clusters_tried}")
+
+        # Step 1: GET current pipeline spec
+        pipeline_response = self.get_pipeline(workspace_id, pipeline_id)
+
+        # Step 2: Find target task and apply promotion
+        tasks = pipeline_response.get('tasks') or []
+        task_found = False
+        tried_set = set(clusters_tried)
+
+        for task in tasks:
+            if task.get('name') == task_key:
+                # Only promotable task types can have task_cluster_id / cluster_ids.
+                # condition_task, switch_case_task, for_each_task, sleep_task and
+                # run_job_task are CLUSTER_ID_RESTRICTED in the API and can never
+                # trigger cluster bumps — skip silently if we encounter one.
+                task_type_info = task.get('pipeline_task_type') or {}
+                task_type_name = task_type_info.get('name', '')
+                promotable_type_names = {
+                    'Notebook', 'Jar', 'Python', 'Scala', 'SQL',
+                }
+                if task_type_name and task_type_name not in promotable_type_names:
+                    self.log.warning(
+                        f"Task '{task_key}' has type '{task_type_name}' which cannot "
+                        f"have a cluster assignment — skipping promotion")
+                    return
+
+                task['task_cluster'] = {'cluster_id': successful_cluster_id}
+                old_cluster_ids = task.get('cluster_ids') or []
+                unusable = [cid for cid in old_cluster_ids
+                            if cid not in tried_set and usable_cluster_ids is not None and cid not in usable_cluster_ids]
+                for cid in unusable:
+                    self.log.info(
+                        f"Removing fallback cluster {cid} from task '{task_key}': it is no longer available to workspace {workspace_id}")
+                task['cluster_ids'] = [cid for cid in old_cluster_ids if cid not in tried_set and cid not in unusable]
+                task_found = True
+                self.log.info(
+                    f"Task '{task_key}': task_cluster_id={successful_cluster_id}, "
+                    f"remaining cluster_ids={task['cluster_ids']}")
+                break
+
+        if not task_found:
+            self.log.warning(
+                f"Task '{task_key}' not found in pipeline {pipeline_id} — skipping promotion")
+            return
+
+        # Step 3: Rebuild EditPipeline body from updated GET response
+        edit_pipeline_body = self._build_edit_pipeline_from_get_response(pipeline_response)
+
+        # Step 4: PUT pipeline — updates DB and regenerates DAG file atomically
+        self.update_pipeline(workspace_id, pipeline_id, edit_pipeline_body)
+        self.log.info(
+            f"Cluster promotion complete for task '{task_key}' in pipeline {pipeline_id}")

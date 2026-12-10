@@ -10,7 +10,7 @@ def read(*parts):
 
 setup(
     name='airflow-yeedu-operator',
-    version='2.10.1',
+    version='2.11.0',
     description='Submission and monitoring of jobs and notebooks using the Yeedu API in Apache Airflow.',
     long_description=read('README.md'),
     long_description_content_type='text/markdown',
@@ -25,6 +25,13 @@ setup(
         'cron_descriptor',
         'msal>=1.20.0',
     ],
+    entry_points={
+        # Registers the timetables with Airflow without copying files into the plugins folder
+        'airflow.plugins': [
+            'fixed_interval_timetable_plugin = yeedu.plugins.fixed_interval_timetable_plugin:FixedIntervalTimetablePlugin',
+            'quartz_timetable_plugin = yeedu.plugins.quartz_timetable_plugin:QuartzTimetablePlugin',
+        ],
+    },
     project_urls={
         'GitHub': 'https://github.com/yeedu-io/Apache-Airflow-Operator',
     },
